@@ -11,6 +11,7 @@ on:
 
 env:
   CONFIG_ENV: config.env
+  CLEAN_BUILD: ${{ inputs.CLEAN_BUILD }}
 
 jobs:
   build:
@@ -84,7 +85,7 @@ jobs:
             python3 python-is-python3 git make
           mkdir -p "$GITHUB_WORKSPACE/kernel_workspace/clang"
 
-      # ---------------- Clang 缓存（关键：让 CLEAN_BUILD 有意义） ----------------
+      # ---------------- Clang 缓存 ----------------
       - name: Cache Clang toolchain
         id: cache-clang
         if: ${{ inputs.CLEAN_BUILD != true }}
@@ -110,7 +111,7 @@ jobs:
           echo "CLANG_BIN=$CLANG_DIR/bin" >> "$GITHUB_ENV"
 
           # 1) 缓存命中 & 不要求清理 → 直接用
-          if [ -x "$CLANG_DIR/bin/clang" ] && [ "${CLEAN_BUILD}" != "true" ]; then
+          if [ -x "$CLANG_DIR/bin/clang" ] && [ "${CLEAN_BUILD:-false}" != "true" ]; then
             echo ">> Clang cache HIT at $CLANG_DIR (skip download)"
             echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
             "$CLANG_DIR/bin/clang" --version
@@ -118,7 +119,7 @@ jobs:
           fi
 
           # 2) 需要下载
-          if [ "${CLEAN_BUILD}" = "true" ]; then
+          if [ "${CLEAN_BUILD:-false}" = "true" ]; then
             echo ">> CLEAN_BUILD=true → 强制重新下载 Clang"
           else
             echo ">> Cache MISS → 下载 Clang ${CLANG_VERSION}"
@@ -211,9 +212,9 @@ jobs:
           cp "$DEFCONFIG" "${DEFCONFIG}.orig"
 
           # 清除冲突项
-          sed -i -E '/^CONFIG_(KSU|KSU_|APATCH)/d'       "$DEFCONFIG"
-          sed -i -E '/^CONFIG_KALLSYMS(=|_)/d'           "$DEFCONFIG"
-          sed -i -E '/^CONFIG_(LTO|LTO_CLANG|THINLTO|CFI)/d' "$DEFCONFIG"
+          sed -i -E '/^CONFIG_(KSU|KSU_|APATCH)/d'            "$DEFCONFIG"
+          sed -i -E '/^CONFIG_KALLSYMS(=|_)/d'                "$DEFCONFIG"
+          sed -i -E '/^CONFIG_(LTO|LTO_CLANG|THINLTO|CFI)/d'  "$DEFCONFIG"
           sed -i -E '/^# CONFIG_(LTO|LTO_CLANG|THINLTO|CFI)/d' "$DEFCONFIG"
 
           # 追加 APatch 必需项
