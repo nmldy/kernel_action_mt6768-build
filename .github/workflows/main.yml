@@ -132,6 +132,18 @@ jobs:
           [ "$OLD_ANDROID_SUPPORT" = "true" ] && apply_patch OLD_ANDROID_SUPPORT.patch
           [ "$KSU_REVERT" = "true" ]        && apply_patch KSU_REVERT.patch
           [ "$KSU_HOOKS_PATCH" = "true" ]   && apply_patch KSU_HOOKS_PATCH.patch
+
+          # 上游源码 bug 修复：i2c-mtk.c 的 mt_i2c_parse_dt() 里
+          # 用未声明的裸变量 id（应为 i2c->id），GCC/Clang 都会报
+          # "use of undeclared identifier 'id'"。这里做幂等替换：
+          # 仅当 bug 行仍存在时才改，上游若已修复则跳过。
+          I2C_FILE="drivers/i2c/busses/i2c-mtk.c"
+          if grep -qF 'if ((id == 1) || (id == 6) || (id == 8))' "$I2C_FILE"; then
+            sed -i 's/if ((id == 1) || (id == 6) || (id == 8))/if ((i2c->id == 1) || (i2c->id == 6) || (i2c->id == 8))/' "$I2C_FILE"
+            echo "已修复 i2c-mtk.c 未声明 id 的上游 bug"
+          else
+            echo "i2c-mtk.c 无需修复（上游已修复或结构不同）"
+          fi
           echo "补丁步骤完成"
 
       # -----------------------------------------------------------------------
@@ -180,6 +192,12 @@ jobs:
           if [ "$DISABLE_CC_WERROR" = "true" ]; then
             EXTRA_CFLAGS="$EXTRA_CFLAGS -Wno-error"
           fi
+
+          # 关键：DISABLE_LTO 由 GITHUB_ENV 注入为 "true"，若留着会被内核
+          # kernel/Makefile:43 的 CFLAGS_sys_ni.o = $(DISABLE_LTO) 展开成命令行参数
+          # "true"，导致 clang 报 "no such file or directory: 'true'"。
+          # LTO 已在第 7 步用 scripts/config -d LTO 关掉，这里必须 unset 掉该环境变量。
+          unset DISABLE_LTO DISABLE_CC_WERROR
 
           make -j"$(nproc)" O=out \
             ARCH="$KERNEL_ARCH" \
