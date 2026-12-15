@@ -139,22 +139,26 @@ jobs:
         working-directory: kernel
         run: |
           export ARCH="$KERNEL_ARCH"
-          export KCONFIG_CONFIG=out/.config
+          # 注意：绝对不要 export KCONFIG_CONFIG=out/.config。
+          # 使用 O=out 时 make 会进入 out/ 子目录，该变量会被解析成 out/out/.config，
+          # 导致 conf 写配置失败（"Error during writing of the configuration"）。
+          # 让 Makefile 自己管理 out/.config；scripts/config 用 --file 显式指向即可。
+          unset KCONFIG_CONFIG
 
           mkdir -p out
           make O=out ARCH="$KERNEL_ARCH" "$KERNEL_CONFIG"
 
           # APatch 硬性要求：CONFIG_KALLSYMS=y + CONFIG_KALLSYMS_ALL=y
           if [ "$ADD_APATCH_SUPPORT" = "true" ]; then
-            ./scripts/config -e KALLSYMS -e KALLSYMS_ALL
+            ./scripts/config --file out/.config -e KALLSYMS -e KALLSYMS_ALL
           fi
           # 4.14 上 OverlayFS 对 APM 模块更友好
           if [ "$ADD_OVERLAYFS_CONFIG" = "true" ]; then
-            ./scripts/config -e OVERLAY_FS
+            ./scripts/config --file out/.config -e OVERLAY_FS
           fi
           # 关闭 LTO（老内核 + Clang 10 更稳）
           if [ "$DISABLE_LTO" = "true" ]; then
-            ./scripts/config -d LTO -d LTO_CLANG
+            ./scripts/config --file out/.config -d LTO -d LTO_CLANG
           fi
 
           # 让 Kconfig 重新解析依赖关系
