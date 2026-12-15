@@ -56,31 +56,68 @@ jobs:
           path: kernel_workspace/clang/clang-${{ env.CLANG_VERSION }}
           key: clang-${{ env.CLANG_VERSION }}-v1
 
-      # ⚠️ 核心修复：直接按 CLANG_SOURCE 直链下载，不再拼接 AOSP URL
-      - name: Fetch Clang (direct from CLANG_SOURCE)
+      # ==================== Clang 下载 + 自动探测位置 ====================
+      - name: Fetch Clang (auto-detect layout)
         shell: bash
         run: |
           set -euo pipefail
           CLANG_DIR="$GITHUB_WORKSPACE/kernel_workspace/clang/clang-${CLANG_VERSION}"
 
-          if [ -x "$CLANG_DIR/bin/clang" ] && [ "${CLEAN_BUILD:-false}" != "true" ]; then
-            echo ">> Clang cache HIT"
-            echo "$CLANG_DIR/bin" >> $GITHUB_PATH
-            "$CLANG_DIR/bin/clang" --version
-            exit 0
+          # —— 缓存命中检测（兼容 bin/ 布局和 flat 布局）——
+          if [ "${CLEAN_BUILD:-false}" != "true" ]; then
+            if [ -x "$CLANG_DIR/bin/clang" ]; then
+              echo ">> Clang cache HIT (bin layout)"
+              echo "$CLANG_DIR/bin" >> $GITHUB_PATH
+              "$CLANG_DIR/bin/clang" --version
+              exit 0
+            elif [ -x "$CLANG_DIR/clang" ]; then
+              echo ">> Clang cache HIT (flat layout)"
+              echo "$CLANG_DIR" >> $GITHUB_PATH
+              "$CLANG_DIR/clang" --version
+              exit 0
+            fi
           fi
 
           echo ">> Downloading: ${CLANG_SOURCE}"
           rm -rf "$CLANG_DIR" && mkdir -p "$CLANG_DIR"
           cd "$GITHUB_WORKSPACE/kernel_workspace/clang"
-
           curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 900 -o clang.tar.gz "${CLANG_SOURCE}"
           tar -xzf clang.tar.gz -C "$CLANG_DIR" --strip-components=1
           rm -f clang.tar.gz
 
-          [ -x "$CLANG_DIR/bin/clang" ] || { echo "::error::clang missing"; ls -la "$CLANG_DIR"; exit 1; }
-          echo "$CLANG_DIR/bin" >> $GITHUB_PATH
-          "$CLANG_DIR/bin/clang" --version
+          # —— 自动探测 clang 位置 ——
+          CLANG_BIN_DIR=""
+          for d in "$CLANG_DIR/bin" "$CLANG_DIR"; do
+            if [ -x "$d/clang" ]; then
+              CLANG_BIN_DIR="$d"
+              break
+            fi
+          done
+
+          # 如果只有 clang-NN（没有 clang），创建 clang 别名
+          if [ -z "$CLANG_BIN_DIR" ]; then
+            for d in "$CLANG_DIR/bin" "$CLANG_DIR"; do
+              [ -d "$d" ] || continue
+              found=$(ls -1 "$d"/clang-[0-9]* 2>/dev/null | grep -v '\.' | head -1 || true)
+              if [ -n "$found" ] && [ -x "$found" ] && [ ! -L "$found" ]; then
+                echo ">> Found $(basename "$found"), creating clang symlink"
+                ln -sf "$(basename "$found")" "$d/clang"
+                CLANG_BIN_DIR="$d"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$CLANG_BIN_DIR" ]; then
+            echo "::error::clang not found anywhere in $CLANG_DIR"
+            ls -la "$CLANG_DIR"
+            ls -la "$CLANG_DIR/bin" 2>/dev/null || true
+            exit 1
+          fi
+
+          echo ">> Clang bin dir: $CLANG_BIN_DIR"
+          echo "$CLANG_BIN_DIR" >> $GITHUB_PATH
+          "$CLANG_BIN_DIR/clang" --version
 
       - name: Clone kernel
         run: |
@@ -155,7 +192,7 @@ jobs:
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/kernel_workspace"
           IMG="android-kernel/out/arch/${KERNEL_ARCH}/boot/${KERNEL_IMAGE_NAME}"
-          [ -f "$IMG" ] || { echo "::error::missing kernel image"; exit 1; }
+          [ -f "$IMG" ] || { echo "::error::missing kernel image"; ls -la "$(dirname "$IMG")" || true; exit 1; }
 
           rm -rf AnyKernel3
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
@@ -165,6 +202,13 @@ jobs:
           for n in "${KERNEL_IMAGE_NAME}" Image.gz-dtb Image.gz Image; do
             [ -f "$BOOT_DIR/$n" ] && cp "$BOOT_DIR/$n" AnyKernel3/ && break
           done
+
+          {
+            echo "Kernel: MT6768 / merlin"
+            echo "Clang:  ${CLANG_VERSION}"
+            echo "APatch: KALLSYMS_ALL=y"
+            echo "Build:  $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          } > AnyKernel3/version.txt
 
       - uses: actions/upload-artifact@v4
         with:
