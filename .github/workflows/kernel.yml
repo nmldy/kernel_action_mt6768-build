@@ -46,7 +46,15 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi build-essential bc bison flex libssl-dev libbz2-dev zlib1g-dev zip curl wget unzip xz-utils liblz4-tool lzop device-tree-compiler python3 python-is-python3 git make
+          sudo apt-get install -y -qq \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi \
+            build-essential bc bison flex libssl-dev libbz2-dev zlib1g-dev \
+            zip curl wget unzip xz-utils liblz4-tool lzop device-tree-compiler \
+            python3 python-is-python3 git make \
+            libz3-4
+          # 验证 libz3.so.4 已就位
+          ldconfig -p | grep libz3 || true
           mkdir -p $GITHUB_WORKSPACE/kernel_workspace/clang
 
       - name: Cache Clang
@@ -54,9 +62,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: kernel_workspace/clang/clang-${{ env.CLANG_VERSION }}
-          key: clang-${{ env.CLANG_VERSION }}-v2
+          key: clang-${{ env.CLANG_VERSION }}-v3
 
-      # ==================== Clang 下载 + wrapper 方案 ====================
+      # ==================== Clang 下载 + wrapper ====================
       - name: Fetch Clang (wrapper-safe)
         shell: bash
         run: |
@@ -64,7 +72,6 @@ jobs:
           CLANG_DIR="$GITHUB_WORKSPACE/kernel_workspace/clang/clang-${CLANG_VERSION}"
           WRAPPER="$CLANG_DIR/.wrapper"
 
-          # 若缓存命中且 wrapper 已就绪，直接使用
           if [ "${CLEAN_BUILD:-false}" != "true" ] && [ -x "$WRAPPER/clang" ]; then
             echo ">> Clang cache HIT (wrapper ready)"
             echo "$WRAPPER" >> $GITHUB_PATH
@@ -80,14 +87,13 @@ jobs:
           tar -xzf clang.tar.gz -C "$CLANG_DIR" --strip-components=1
           rm -f clang.tar.gz
 
-          # —— 找真正的 clang 二进制：只认普通文件，跳过同名目录 ——
+          # 找真正的 clang 二进制（-f 跳过同名目录）
           CLANG_EXEC=""
           for path in \
             "$CLANG_DIR/clang" \
             "$CLANG_DIR/bin/clang" \
             "$CLANG_DIR"/clang-* \
             "$CLANG_DIR"/bin/clang-*; do
-            # -f 只对普通文件/有效符号链接返回 true，会自动跳过 clang/ 目录
             if [ -f "$path" ] && [ -x "$path" ]; then
               CLANG_EXEC="$path"
               break
@@ -102,14 +108,24 @@ jobs:
 
           echo ">> Real clang binary: $CLANG_EXEC"
 
-          # —— 创建 wrapper 目录，把 clang 指向真实二进制 ——
-          # 目录里的 clang/ 是 LLVM 资源，绝不能删除或覆盖；
-          # wrapper 在前、根目录在后，PATH 查找时优先命中 wrapper。
+          # wrapper 目录：clang -> 真实二进制
           rm -rf "$WRAPPER" && mkdir -p "$WRAPPER"
           ln -sf "$CLANG_EXEC" "$WRAPPER/clang"
           ln -sf "$CLANG_EXEC" "$WRAPPER/clang++"
-          [ -f "$(dirname "$CLANG_EXEC")/clang-cl" ]  && ln -sf "$(dirname "$CLANG_EXEC")/clang-cl"  "$WRAPPER/clang-cl"  || true
-          [ -f "$(dirname "$CLANG_EXEC")/clang-cpp" ] && ln -sf "$(dirname "$CLANG_EXEC")/clang-cpp" "$WRAPPER/clang-cpp" || true
+          EXEC_DIR="$(dirname "$CLANG_EXEC")"
+          [ -f "$EXEC_DIR/clang-cl" ]  && ln -sf "$EXEC_DIR/clang-cl"  "$WRAPPER/clang-cl"  || true
+          [ -f "$EXEC_DIR/clang-cpp" ] && ln -sf "$EXEC_DIR/clang-cpp" "$WRAPPER/clang-cpp" || true
+
+          # 检查 libz3.so.4；缺失则从系统已有 libz3.so 建符号链接兜底
+          if ! ldconfig -p | grep -q 'libz3\.so\.4'; then
+            echo ">> libz3.so.4 not registered, trying symlink fallback"
+            Z3_LIB=$(ldconfig -p | grep -oP '/[^ ]+/libz3\.so$' | head -1 || true)
+            if [ -n "$Z3_LIB" ] && [ -e "$Z3_LIB" ]; then
+              sudo ln -sf "$Z3_LIB" "${Z3_LIB}.4" || true
+              sudo ldconfig || true
+              echo ">> Linked $Z3_LIB -> ${Z3_LIB}.4"
+            fi
+          fi
 
           echo "$WRAPPER" >> $GITHUB_PATH
           echo "$CLANG_DIR" >> $GITHUB_PATH
