@@ -1,58 +1,227 @@
-# ===================== 全局 =====================
-CONFIG_ENV=config.env
+name: Build Kernel for APatch (MT6768 / merlin)
 
-# ===================== 内核仓库 =====================
-KERNEL_SOURCE=https://github.com/Jbub5/android_kernel_xiaomi_mt6768
-KERNEL_SOURCE_BRANCH=kernel-tree
-KERNEL_CONFIG=merlin_defconfig
-KERNEL_IMAGE_NAME=Image.gz-dtb
-KERNEL_ARCH=arm64
-KERNEL_CROSS=aarch64-linux-gnu-
-KERNEL_CROSS32=arm-linux-gnueabi-
+on:
+  workflow_dispatch:
+    inputs:
+      CLEAN_BUILD:
+        description: "忽略 Clang 缓存，强制重新下载（默认 false 走缓存）"
+        required: false
+        default: "false"
+        type: boolean
 
-# ===================== 编译器（关键改动） =====================
-# ⚠️ 不再使用 AOSP Clang 12
-# AOSP Clang 与 MTK 4.14 内核 Makefile 存在 "clang: no such file or directory: 'true'"
-# 的深层兼容性缺陷，无法通过 LLVM_IAS=0/1 修复。
-# 改用社区为 ≤4.14 内核验证过的 ZyCromerZ Clang 10，内置旧内核兼容补丁，可绕开该 bug。
-USE_CUSTOM_CLANG=true
-CLANG_SOURCE=https://github.com/ZyCromerZ/Clang/releases/download/10.0.1-20220724-release/Clang-10.0.1-20220724.tar.gz
-CLANG_BRANCH=
-CLANG_VERSION=zyc-clang10
+env:
+  CONFIG_ENV: config.env
+  CLEAN_BUILD: ${{ inputs.CLEAN_BUILD }}
 
-# 旧字段（保留空值，避免旧脚本误引用；新 workflow 不读取）
-CUSTOM_CLANG_SOURCE=
-CUSTOM_CLANG_BRANCH=
+jobs:
+  build:
+    name: Build on ${{ github.ref_name }} by @${{ github.actor }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
 
-# ===================== KernelSU（全部关闭，避免与 APatch 冲突） =====================
-ENABLE_KERNELSU=false
-KSU_REVERT=false
-KSU_HOOKS_PATCH=false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-# ===================== APatch 必需配置 =====================
-# APatch 硬性要求：CONFIG_KALLSYMS=y + CONFIG_KALLSYMS_ALL=y
-ADD_APATCH_SUPPORT=true
-# 4.14 上开启 OverlayFS 对 APM 模块兼容更友好
-ADD_OVERLAYFS_CONFIG=true
-ADD_KPROBES_CONFIG=false
-FIX_APATCH_OPENELA=false
-OLD_ANDROID_SUPPORT=false
+      - name: Parse config.env → GITHUB_ENV
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -f config.env ] || { echo "::error::config.env not found"; exit 1; }
+          set -a; source config.env; set +a
+          vars=(
+            KERNEL_SOURCE KERNEL_SOURCE_BRANCH KERNEL_CONFIG
+            KERNEL_IMAGE_NAME KERNEL_ARCH KERNEL_CROSS KERNEL_CROSS32
+            CLANG_SOURCE CLANG_VERSION
+            ADD_OVERLAYFS_CONFIG KCFLAGS_EXTRA
+            USE_CUSTOM_ANYKERNEL3 CUSTOM_ANYKERNEL3_SOURCE CUSTOM_ANYKERNEL3_BRANCH
+          )
+          for v in "${vars[@]}"; do
+            [ -n "${!v:-}" ] && printf '%s=%s\n' "$v" "${!v}" >> "$GITHUB_ENV"
+          done
 
-# ===================== 编译选项 =====================
-DISABLE_LTO=true
-DISABLE_CC_WERROR=true
-KCFLAGS_EXTRA="-fcommon"
+      - name: Free Disk Space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false; android: true; dotnet: true; haskell: true
+          large-packages: false; docker-images: true; swap-storage: false
 
-# ===================== AnyKernel3 =====================
-USE_CUSTOM_ANYKERNEL3=false
-CUSTOM_ANYKERNEL3_SOURCE=https://github.com/osm0sis/AnyKernel3.git
-CUSTOM_ANYKERNEL3_BRANCH=master
+      - name: Set swap to 10G
+        uses: pierotofy/set-swap-space@master
+        with: { swap-size-gb: 10 }
 
-# ===================== 其它 =====================
-NEED_DTBO=false
-BUILD_BOOT_IMG=false
-SOURCE_BOOT_IMAGE=
-ENABLE_CCACHE=false
-ADD_LOCALVERSION_TO_FILENAME=false
-REMOVE_UNUSED_PACKAGES=false
-FIX_WIFI_SPEED=false
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            build-essential bc bison flex libssl-dev libbz2-dev zlib1g-dev \
+            zip curl wget unzip xz-utils liblz4-tool lzop device-tree-compiler \
+            python3 python-is-python3 git make
+          mkdir -p "$GITHUB_WORKSPACE/kernel_workspace/clang"
+
+      # ---------------- Clang 缓存 ----------------
+      - name: Cache Clang toolchain
+        if: ${{ inputs.CLEAN_BUILD != true }}
+        uses: actions/cache@v4
+        with:
+          path: kernel_workspace/clang/clang-${{ env.CLANG_VERSION }}
+          key: clang-${{ env.CLANG_VERSION }}-v1
+
+      # ---------------- Clang 下载（ZyCromerZ 直链） ----------------
+      - name: Fetch ZyCromerZ Clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLANG_VERSION="${CLANG_VERSION:-zyc-clang10}"
+          CLANG_DIR="$GITHUB_WORKSPACE/kernel_workspace/clang/clang-${CLANG_VERSION}"
+
+          if [ -x "$CLANG_DIR/bin/clang" ] && [ "${CLEAN_BUILD:-false}" != "true" ]; then
+            echo ">> Clang cache HIT at $CLANG_DIR"
+            echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
+            "$CLANG_DIR/bin/clang" --version
+            exit 0
+          fi
+
+          echo ">> Downloading: ${CLANG_SOURCE}"
+          rm -rf "$CLANG_DIR" && mkdir -p "$CLANG_DIR"
+          cd "$GITHUB_WORKSPACE/kernel_workspace/clang"
+
+          curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 900 \
+            -o clang.tar.gz "${CLANG_SOURCE}"
+
+          tar -xzf clang.tar.gz -C "$CLANG_DIR" --strip-components=1
+          rm -f clang.tar.gz
+
+          [ -x "$CLANG_DIR/bin/clang" ] || { echo "::error::clang missing"; ls -la "$CLANG_DIR"; exit 1; }
+          echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
+          "$CLANG_DIR/bin/clang" --version
+
+      # ---------------- 内核源码 ----------------
+      - name: Clone kernel source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+          rm -rf android-kernel
+          git clone --depth=1 --single-branch --recursive \
+            -b "$KERNEL_SOURCE_BRANCH" "$KERNEL_SOURCE" android-kernel
+          cd android-kernel
+          git submodule update --init --recursive --depth=1 || true
+          echo "KERNEL_DIR=$(pwd)" >> "$GITHUB_ENV"
+
+      - name: Patch i2c-mtk (safe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          F="drivers/i2c/busses/i2c-mtk.c"
+          if [ -f "$F" ] && grep -q 'if ((id == 1) || (id == 6) || (id == 8))' "$F"; then
+            sed -i 's/if ((id == 1) || (id == 6) || (id == 8))/if ((i2c->id == 1) || (i2c->id == 6) || (i2c->id == 8))/' "$F"
+          fi
+
+      # ---------------- defconfig ----------------
+      - name: Adjust defconfig for APatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+          DEFCONFIG="arch/arm64/configs/${KERNEL_CONFIG}"
+          cp "$DEFCONFIG" "${DEFCONFIG}.orig"
+
+          sed -i -E '/^[[:space:]]*#?[[:space:]]*CONFIG_KALLSYMS(=|_| )/d'          "$DEFCONFIG"
+          sed -i -E '/^[[:space:]]*#?[[:space:]]*CONFIG_(LTO|LTO_CLANG|THINLTO)/d' "$DEFCONFIG"
+
+          cat >> "$DEFCONFIG" <<'EOF'
+
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_KALLSYMS_BASE_RELATIVE=y
+          # CONFIG_LTO is not set
+          # CONFIG_LTO_CLANG is not set
+          # CONFIG_THINLTO is not set
+          EOF
+          [ "${ADD_OVERLAYFS_CONFIG:-false}" = "true" ] && echo "CONFIG_OVERLAY_FS=y" >> "$DEFCONFIG"
+
+      # ---------------- 编译 ----------------
+      - name: Build kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+
+          MAKE_ARGS=(
+            "O=out" "ARCH=${KERNEL_ARCH}"
+            "CC=clang" "LD=ld.lld" "AS=llvm-as" "AR=llvm-ar"
+            "NM=llvm-nm" "OBJCOPY=llvm-objcopy" "OBJDUMP=llvm-objdump"
+            "READELF=llvm-readelf" "STRIP=llvm-strip"
+            "CLANG_TRIPLE=${KERNEL_CROSS}"
+            "CROSS_COMPILE=${KERNEL_CROSS}"
+            "CROSS_COMPILE_ARM32=${KERNEL_CROSS32}"
+            "LLVM=1" "LLVM_IAS=0"
+            "CONFIG_NO_ERROR_ON_MISMATCH=y"
+            "TARGET_BUILD_VARIANT=user"
+          )
+
+          make "${MAKE_ARGS[@]}" "${KERNEL_CONFIG}"
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          for sym in KALLSYMS KALLSYMS_ALL; do
+            grep -q "^CONFIG_${sym}=y" out/.config || { echo "::error::CONFIG_${sym} missing"; exit 1; }
+          done
+          grep -q '^CONFIG_KSU=y' out/.config && { echo "::error::CONFIG_KSU=y detected"; exit 1; }
+
+          JOBS=$(nproc); [ "$JOBS" -gt 8 ] && JOBS=8
+          make -j${JOBS} "${MAKE_ARGS[@]}" \
+            KCFLAGS="${KCFLAGS_EXTRA:-}" WERROR=0 2>&1 | tee build.log
+
+      # ---------------- 产物 ----------------
+      - name: Verify kernel image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+          IMG="android-kernel/out/arch/${KERNEL_ARCH}/boot/${KERNEL_IMAGE_NAME}"
+          [ -f "$IMG" ] && echo "CHECK_FILE_IS_OK=true" >> "$GITHUB_ENV" || { echo "::error::missing"; exit 1; }
+
+      - name: Prepare AnyKernel3
+        if: env.CHECK_FILE_IS_OK == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+          rm -rf AnyKernel3
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git
+
+          BOOT_DIR="android-kernel/out/arch/${KERNEL_ARCH}/boot"
+          for n in "${KERNEL_IMAGE_NAME}" Image.gz-dtb Image.gz Image; do
+            [ -f "$BOOT_DIR/$n" ] && cp "$BOOT_DIR/$n" AnyKernel3/ && break
+          done
+          {
+            echo "Kernel: MT6768 / merlin"
+            echo "Clang:  ${CLANG_VERSION}"
+            echo "APatch: KALLSYMS_ALL=y"
+            echo "Build:  $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          } > AnyKernel3/version.txt
+
+      - name: Upload AnyKernel3
+        if: env.CHECK_FILE_IS_OK == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-merlin-apatch-${{ github.run_id }}
+          path: kernel_workspace/AnyKernel3/*
+          if-no-files-found: error
+
+      - name: Upload debug artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-merlin-${{ github.run_id }}
+          path: |
+            kernel_workspace/android-kernel/out/.config
+            kernel_workspace/android-kernel/build.log
+          if-no-files-found: ignore
+          retention-days: 7
