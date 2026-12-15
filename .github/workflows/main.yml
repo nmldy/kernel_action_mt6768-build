@@ -1,26 +1,224 @@
-name: Compress to 7z
+# =============================================================================
+#  Kernel Build : MT6768 / 4.14  (ZyCromerZ Clang 10 + APatch)
+#  说明：所有内核相关取值均来自仓库根目录的 config.env（真实配置，非占位符）
+# =============================================================================
+name: Build Kernel MT6768 (Clang 10 + APatch)
 
 on:
-  workflow_dispatch:
+  workflow_dispatch:                       # 支持手动触发
+  push:
+    branches: [ main ]                     # push 到 main 时触发
 
 jobs:
-  compress:
-    runs-on: ubuntu-latest
+  build:
+    # ubuntu-22.04 对 Clang 10 / 老内核兼容性最好（不要用 24.04，glibc 太新）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
     steps:
-      - name: Checkout repository
+      # -----------------------------------------------------------------------
+      - name: 1. Checkout 本仓库（含 config.env 与 patches）
         uses: actions/checkout@v4
 
-      - name: Install 7-Zip
+      # -----------------------------------------------------------------------
+      - name: 2. 载入 config.env
+        run: |
+          set -a
+          # shellcheck disable=SC1091
+          . ./config.env
+          set +a
+
+          # 关键项校验：缺一个就直接失败，避免带着空值往下跑
+          for v in KERNEL_SOURCE KERNEL_SOURCE_BRANCH KERNEL_CONFIG \
+                   KERNEL_IMAGE_NAME KERNEL_ARCH KERNEL_CROSS CLANG_SOURCE; do
+            eval "val=\${$v:-}"
+            if [ -z "$val" ]; then
+              echo "::error::config.env 缺少必填项 $v"
+              exit 1
+            fi
+          done
+
+          # 把需要的变量写入环境，供后续步骤使用
+          {
+            echo "KERNEL_SOURCE=$KERNEL_SOURCE"
+            echo "KERNEL_SOURCE_BRANCH=$KERNEL_SOURCE_BRANCH"
+            echo "KERNEL_CONFIG=$KERNEL_CONFIG"
+            echo "KERNEL_IMAGE_NAME=$KERNEL_IMAGE_NAME"
+            echo "KERNEL_ARCH=$KERNEL_ARCH"
+            echo "KERNEL_CROSS=$KERNEL_CROSS"
+            echo "KERNEL_CROSS32=$KERNEL_CROSS32"
+            echo "CLANG_SOURCE=$CLANG_SOURCE"
+            echo "ADD_APATCH_SUPPORT=$ADD_APATCH_SUPPORT"
+            echo "ADD_OVERLAYFS_CONFIG=$ADD_OVERLAYFS_CONFIG"
+            echo "DISABLE_LTO=$DISABLE_LTO"
+            echo "DISABLE_CC_WERROR=$DISABLE_CC_WERROR"
+            echo "KCFLAGS_EXTRA=$KCFLAGS_EXTRA"
+            echo "FIX_APATCH_OPENELA=$FIX_APATCH_OPENELA"
+            echo "OLD_ANDROID_SUPPORT=$OLD_ANDROID_SUPPORT"
+            echo "KSU_REVERT=$KSU_REVERT"
+            echo "KSU_HOOKS_PATCH=$KSU_HOOKS_PATCH"
+            echo "CUSTOM_ANYKERNEL3_SOURCE=$CUSTOM_ANYKERNEL3_SOURCE"
+            echo "CUSTOM_ANYKERNEL3_BRANCH=$CUSTOM_ANYKERNEL3_BRANCH"
+          } >> "$GITHUB_ENV"
+
+          echo "==== 已载入配置 ===="
+          grep -E '^(KERNEL_|CLANG_|ADD_|DISABLE_|FIX_|OLD_|KSU_|KCFLAGS_|CUSTOM_)' config.env
+
+      # -----------------------------------------------------------------------
+      - name: 3. 安装编译依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libncurses-dev \
+            libelf-dev xz-utils zip curl wget git cpio file \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
+            p7zip-full
 
-      - name: Create 7z archive
+      # -----------------------------------------------------------------------
+      - name: 4. 下载并部署 Clang 10 工具链
         run: |
-          7z a -t7z release.7z ./ -xr!'.git' -xr!'.github' -xr!'release.7z'
+          mkdir -p "$GITHUB_WORKSPACE/clang"
+          curl -L --retry 3 --fail --silent --show-error \
+            -o "$GITHUB_WORKSPACE/clang.tar.gz" "$CLANG_SOURCE"
+          tar -xzf "$GITHUB_WORKSPACE/clang.tar.gz" -C "$GITHUB_WORKSPACE/clang"
 
-      - name: Upload 7z artifact
+          # 自动定位 clang 二进制所在目录，兼容不同的压缩包层级
+          CLANG_BIN="$(find "$GITHUB_WORKSPACE/clang" -type f -path '*/bin/clang' | head -n1)"
+          if [ -z "$CLANG_BIN" ]; then
+            echo "::error::在 Clang 压缩包中找不到 bin/clang，请检查 CLANG_SOURCE"
+            exit 1
+          fi
+          CLANG_DIR="$(dirname "$CLANG_BIN")"
+          echo "$CLANG_DIR" >> "$GITHUB_PATH"
+          export PATH="$CLANG_DIR:$PATH"
+          "$CLANG_BIN" --version | head -n 2
+
+      # -----------------------------------------------------------------------
+      - name: 5. 拉取内核源码（指定分支）
+        run: |
+          git clone --depth=1 --branch "$KERNEL_SOURCE_BRANCH" \
+            "$KERNEL_SOURCE" "$GITHUB_WORKSPACE/kernel"
+          cd "$GITHUB_WORKSPACE/kernel"
+          echo "内核 HEAD: $(git rev-parse --short HEAD)"
+
+      # -----------------------------------------------------------------------
+      - name: 6. 按 config.env 开关应用补丁
+        working-directory: kernel
+        run: |
+          PATCH_DIR="$GITHUB_WORKSPACE/patches"
+
+          apply_patch() {
+            local p="$PATCH_DIR/$1"
+            [ -f "$p" ] || { echo "跳过（无文件）: $1"; return 0; }
+            if git apply --check "$p" 2>/dev/null; then
+              git apply "$p" && echo "已应用: $1"
+            elif patch -p1 --forward --batch < "$p" >/dev/null 2>&1; then
+              echo "已应用(patch): $1"
+            else
+              echo "::warning::补丁 $1 无法应用，已跳过（若 APT/ROOT 异常请检查此补丁）"
+            fi
+          }
+
+          [ "$FIX_APATCH_OPENELA" = "true" ] && apply_patch FIX_APATCH_OPENELA.patch
+          [ "$OLD_ANDROID_SUPPORT" = "true" ] && apply_patch OLD_ANDROID_SUPPORT.patch
+          [ "$KSU_REVERT" = "true" ]        && apply_patch KSU_REVERT.patch
+          [ "$KSU_HOOKS_PATCH" = "true" ]   && apply_patch KSU_HOOKS_PATCH.patch
+          echo "补丁步骤完成"
+
+      # -----------------------------------------------------------------------
+      - name: 7. 生成内核配置（defconfig + APatch/OverlayFS/LTO）
+        working-directory: kernel
+        run: |
+          export ARCH="$KERNEL_ARCH"
+          export KCONFIG_CONFIG=out/.config
+
+          mkdir -p out
+          make O=out ARCH="$KERNEL_ARCH" "$KERNEL_CONFIG"
+
+          # APatch 硬性要求：CONFIG_KALLSYMS=y + CONFIG_KALLSYMS_ALL=y
+          if [ "$ADD_APATCH_SUPPORT" = "true" ]; then
+            ./scripts/config -e KALLSYMS -e KALLSYMS_ALL
+          fi
+          # 4.14 上 OverlayFS 对 APM 模块更友好
+          if [ "$ADD_OVERLAYFS_CONFIG" = "true" ]; then
+            ./scripts/config -e OVERLAY_FS
+          fi
+          # 关闭 LTO（老内核 + Clang 10 更稳）
+          if [ "$DISABLE_LTO" = "true" ]; then
+            ./scripts/config -d LTO -d LTO_CLANG
+          fi
+
+          # 让 Kconfig 重新解析依赖关系
+          make O=out ARCH="$KERNEL_ARCH" olddefconfig
+
+          echo "==== 校验关键配置 ===="
+          grep -E '^CONFIG_(KALLSYMS|KALLSYMS_ALL|OVERLAY_FS)=' out/.config || true
+
+      # -----------------------------------------------------------------------
+      - name: 8. 编译内核
+        working-directory: kernel
+        run: |
+          CLANG_DIR="$(dirname "$(find "$GITHUB_WORKSPACE/clang" -type f -path '*/bin/clang' | head -n1)")"
+          export PATH="$CLANG_DIR:$PATH"
+          export ARCH="$KERNEL_ARCH"
+          export SUBARCH="arm64"
+
+          EXTRA_CFLAGS="$KCFLAGS_EXTRA"
+          if [ "$DISABLE_CC_WERROR" = "true" ]; then
+            EXTRA_CFLAGS="$EXTRA_CFLAGS -Wno-error"
+          fi
+
+          make -j"$(nproc)" O=out \
+            ARCH="$KERNEL_ARCH" \
+            CC=clang \
+            CLANG_TRIPLE="${KERNEL_CROSS}" \
+            CROSS_COMPILE="$KERNEL_CROSS" \
+            CROSS_COMPILE_ARM32="$KERNEL_CROSS32" \
+            KCFLAGS="$EXTRA_CFLAGS" \
+            "$KERNEL_IMAGE_NAME"
+
+          # 产物校验：镜像不存在或为空 -> 直接失败
+          IMG="out/arch/arm64/boot/$KERNEL_IMAGE_NAME"
+          if [ ! -s "$IMG" ]; then
+            echo "::error::编译未生成有效镜像：$IMG（请查看上方编译日志）"
+            exit 1
+          fi
+          echo "==== 编译产物 ===="
+          ls -lh "$IMG"
+          file "$IMG"
+
+      # -----------------------------------------------------------------------
+      - name: 9. AnyKernel3 打包 + 压缩为 7z
+        run: |
+          IMG="$GITHUB_WORKSPACE/kernel/out/arch/arm64/boot/$KERNEL_IMAGE_NAME"
+
+          git clone --depth=1 --branch "$CUSTOM_ANYKERNEL3_BRANCH" \
+            "$CUSTOM_ANYKERNEL3_SOURCE" "$GITHUB_WORKSPACE/AnyKernel3"
+
+          cp "$IMG" "$GITHUB_WORKSPACE/AnyKernel3/"
+
+          cd "$GITHUB_WORKSPACE/AnyKernel3"
+          rm -f "$GITHUB_WORKSPACE/release.7z"
+          # -xr!'.git' 排除 git 元数据，避免把无关文件打进去
+          7z a -t7z -mx=9 "$GITHUB_WORKSPACE/release.7z" . -xr!'.git'
+
+          # 压缩包校验：文件为空或完整性测试失败 -> 直接失败
+          if [ ! -s "$GITHUB_WORKSPACE/release.7z" ]; then
+            echo "::error::release.7z 为空，打包失败"
+            exit 1
+          fi
+          7z t "$GITHUB_WORKSPACE/release.7z" >/dev/null || {
+            echo "::error::release.7z 完整性测试失败"
+            exit 1
+          }
+          echo "==== 压缩包内容 ===="
+          7z l "$GITHUB_WORKSPACE/release.7z" | tail -n 15
+
+      # -----------------------------------------------------------------------
+      - name: 10. 上传 7z 产物
         uses: actions/upload-artifact@v4
         with:
-          name: release-7z
+          name: kernel-mt6768-7z
           path: release.7z
+          if-no-files-found: error          # 找不到文件就报错，不再静默产出空包
+          retention-days: 30
