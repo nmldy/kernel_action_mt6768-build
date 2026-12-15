@@ -54,28 +54,23 @@ jobs:
         uses: actions/cache@v4
         with:
           path: kernel_workspace/clang/clang-${{ env.CLANG_VERSION }}
-          key: clang-${{ env.CLANG_VERSION }}-v1
+          key: clang-${{ env.CLANG_VERSION }}-v2
 
-      # ==================== Clang 下载 + 自动探测位置 ====================
-      - name: Fetch Clang (auto-detect layout)
+      # ==================== Clang 下载 + wrapper 方案 ====================
+      - name: Fetch Clang (wrapper-safe)
         shell: bash
         run: |
           set -euo pipefail
           CLANG_DIR="$GITHUB_WORKSPACE/kernel_workspace/clang/clang-${CLANG_VERSION}"
+          WRAPPER="$CLANG_DIR/.wrapper"
 
-          # —— 缓存命中检测（兼容 bin/ 布局和 flat 布局）——
-          if [ "${CLEAN_BUILD:-false}" != "true" ]; then
-            if [ -x "$CLANG_DIR/bin/clang" ]; then
-              echo ">> Clang cache HIT (bin layout)"
-              echo "$CLANG_DIR/bin" >> $GITHUB_PATH
-              "$CLANG_DIR/bin/clang" --version
-              exit 0
-            elif [ -x "$CLANG_DIR/clang" ]; then
-              echo ">> Clang cache HIT (flat layout)"
-              echo "$CLANG_DIR" >> $GITHUB_PATH
-              "$CLANG_DIR/clang" --version
-              exit 0
-            fi
+          # 若缓存命中且 wrapper 已就绪，直接使用
+          if [ "${CLEAN_BUILD:-false}" != "true" ] && [ -x "$WRAPPER/clang" ]; then
+            echo ">> Clang cache HIT (wrapper ready)"
+            echo "$WRAPPER" >> $GITHUB_PATH
+            echo "$CLANG_DIR" >> $GITHUB_PATH
+            "$WRAPPER/clang" --version
+            exit 0
           fi
 
           echo ">> Downloading: ${CLANG_SOURCE}"
@@ -85,39 +80,42 @@ jobs:
           tar -xzf clang.tar.gz -C "$CLANG_DIR" --strip-components=1
           rm -f clang.tar.gz
 
-          # —— 自动探测 clang 位置 ——
-          CLANG_BIN_DIR=""
-          for d in "$CLANG_DIR/bin" "$CLANG_DIR"; do
-            if [ -x "$d/clang" ]; then
-              CLANG_BIN_DIR="$d"
+          # —— 找真正的 clang 二进制：只认普通文件，跳过同名目录 ——
+          CLANG_EXEC=""
+          for path in \
+            "$CLANG_DIR/clang" \
+            "$CLANG_DIR/bin/clang" \
+            "$CLANG_DIR"/clang-* \
+            "$CLANG_DIR"/bin/clang-*; do
+            # -f 只对普通文件/有效符号链接返回 true，会自动跳过 clang/ 目录
+            if [ -f "$path" ] && [ -x "$path" ]; then
+              CLANG_EXEC="$path"
               break
             fi
           done
 
-          # 如果只有 clang-NN（没有 clang），创建 clang 别名
-          if [ -z "$CLANG_BIN_DIR" ]; then
-            for d in "$CLANG_DIR/bin" "$CLANG_DIR"; do
-              [ -d "$d" ] || continue
-              found=$(ls -1 "$d"/clang-[0-9]* 2>/dev/null | grep -v '\.' | head -1 || true)
-              if [ -n "$found" ] && [ -x "$found" ] && [ ! -L "$found" ]; then
-                echo ">> Found $(basename "$found"), creating clang symlink"
-                ln -sf "$(basename "$found")" "$d/clang"
-                CLANG_BIN_DIR="$d"
-                break
-              fi
-            done
-          fi
-
-          if [ -z "$CLANG_BIN_DIR" ]; then
-            echo "::error::clang not found anywhere in $CLANG_DIR"
+          if [ -z "$CLANG_EXEC" ]; then
+            echo "::error::No executable clang binary found in $CLANG_DIR"
             ls -la "$CLANG_DIR"
-            ls -la "$CLANG_DIR/bin" 2>/dev/null || true
             exit 1
           fi
 
-          echo ">> Clang bin dir: $CLANG_BIN_DIR"
-          echo "$CLANG_BIN_DIR" >> $GITHUB_PATH
-          "$CLANG_BIN_DIR/clang" --version
+          echo ">> Real clang binary: $CLANG_EXEC"
+
+          # —— 创建 wrapper 目录，把 clang 指向真实二进制 ——
+          # 目录里的 clang/ 是 LLVM 资源，绝不能删除或覆盖；
+          # wrapper 在前、根目录在后，PATH 查找时优先命中 wrapper。
+          rm -rf "$WRAPPER" && mkdir -p "$WRAPPER"
+          ln -sf "$CLANG_EXEC" "$WRAPPER/clang"
+          ln -sf "$CLANG_EXEC" "$WRAPPER/clang++"
+          [ -f "$(dirname "$CLANG_EXEC")/clang-cl" ]  && ln -sf "$(dirname "$CLANG_EXEC")/clang-cl"  "$WRAPPER/clang-cl"  || true
+          [ -f "$(dirname "$CLANG_EXEC")/clang-cpp" ] && ln -sf "$(dirname "$CLANG_EXEC")/clang-cpp" "$WRAPPER/clang-cpp" || true
+
+          echo "$WRAPPER" >> $GITHUB_PATH
+          echo "$CLANG_DIR" >> $GITHUB_PATH
+          echo ">> Wrapper ready: $WRAPPER/clang -> $CLANG_EXEC"
+          "$WRAPPER/clang" --version
+          which clang
 
       - name: Clone kernel
         run: |
