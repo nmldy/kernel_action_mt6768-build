@@ -1,40 +1,19 @@
-name: Package Kernel as 7z
-
-on:
-  workflow_dispatch:
-
-jobs:
-  pack:
-    runs-on: ubuntu-22.04
-    env:
-      SRC_DIR: kernel_workspace/AnyKernel3   # ← 改成你的产物目录
-      OUT_NAME: mt6768-kernel
-    steps:
-      - uses: actions/checkout@v4
-
-      # 若产物来自另一个 build workflow，取消注释取回：
-      # - uses: actions/download-artifact@v4
-      #   with:
-      #     name: kernel-build
-      #     path: kernel_workspace
-
-      - name: Install 7-Zip
-        run: sudo apt-get update && sudo apt-get install -y p7zip-full
-
-      - name: Create 7z archive
+      - name: Pack AnyKernel3 into 7z
+        if: env.CHECK_FILE_IS_OK == 'true'
         run: |
           set -euo pipefail
-          STAMP="$(date -u +%Y%m%d-%H%M)"
-          ARCHIVE="${OUT_NAME}-${STAMP}.7z"
-          test -e "${SRC_DIR}" || { echo "产物不存在: ${SRC_DIR}"; exit 1; }
-          7z a -t7z -mx=9 "${ARCHIVE}" "${SRC_DIR}" -xr'!*.git*'
-          ls -lh "${ARCHIVE}"
-          echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
+          sudo apt-get update && sudo apt-get install -y p7zip-full
+          SRC="$GITHUB_WORKSPACE/kernel_workspace/AnyKernel3"
+          test -d "$SRC" || { echo "产物不存在: $SRC"; exit 1; }
+          ARCHIVE="$GITHUB_WORKSPACE/AnyKernel3-${{ env.DEVICE }}-${{ env.BUILD_TIME }}.7z"
+          7z a -t7z -mx=9 "$ARCHIVE" "$SRC"/*
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          ls -lh "$ARCHIVE"
 
-      - name: Upload 7z artifact
+      - name: Upload 7z
+        if: env.CHECK_FILE_IS_OK == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.OUT_NAME }}
+          name: AnyKernel3-7z-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
-          retention-days: 30
