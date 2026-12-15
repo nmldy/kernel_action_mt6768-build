@@ -1,19 +1,27 @@
-      - name: Pack AnyKernel3 into 7z
-        if: env.CHECK_FILE_IS_OK == 'true'
-        run: |
-          set -euo pipefail
-          sudo apt-get update && sudo apt-get install -y p7zip-full
-          SRC="$GITHUB_WORKSPACE/kernel_workspace/AnyKernel3"
-          test -d "$SRC" || { echo "产物不存在: $SRC"; exit 1; }
-          ARCHIVE="$GITHUB_WORKSPACE/AnyKernel3-${{ env.DEVICE }}-${{ env.BUILD_TIME }}.7z"
-          7z a -t7z -mx=9 "$ARCHIVE" "$SRC"/*
-          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
-          ls -lh "$ARCHIVE"
+name: Compress to 7z
 
-      - name: Upload 7z
-        if: env.CHECK_FILE_IS_OK == 'true'
+on:
+  workflow_dispatch:  # 手动触发，也可按需改为 push 等
+
+jobs:
+  compress:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install 7-Zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full
+
+      - name: Create 7z archive
+        run: |
+          # 将下面的 ./path/to/compress/* 替换为你要压缩的实际路径
+          7z a -t7z release.7z ./path/to/compress/*
+
+      - name: Upload 7z artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AnyKernel3-7z-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
-          path: ${{ env.ARCHIVE }}
-          if-no-files-found: error
+          name: release-7z
+          path: release.7z
