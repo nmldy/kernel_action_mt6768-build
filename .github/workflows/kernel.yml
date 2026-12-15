@@ -43,7 +43,6 @@ jobs:
       - uses: pierotofy/set-swap-space@master
         with: { swap-size-gb: 10 }
 
-      # ==================== 依赖安装（新增 libz3-4） ====================
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
@@ -60,25 +59,25 @@ jobs:
         uses: actions/cache@v4
         with:
           path: kernel_workspace/clang/clang-${{ env.CLANG_VERSION }}
-          key: clang-${{ env.CLANG_VERSION }}-v1
+          key: clang-${{ env.CLANG_VERSION }}-v2
 
-      # ==================== Clang 下载 + 直接使用 clang-10 ====================
-      - name: Fetch Clang (use clang-10 directly)
+      # ==================== Clang 下载 + wrapper（显式 -resource-dir） ====================
+      - name: Fetch Clang (wrapper with -resource-dir)
         shell: bash
         run: |
           set -euo pipefail
           CLANG_DIR="$GITHUB_WORKSPACE/kernel_workspace/clang/clang-${CLANG_VERSION}"
+          WRAPPER="$CLANG_DIR/clang-wrapper"
 
-          # 缓存命中检测：直接找 clang-10
-          if [ "${CLEAN_BUILD:-false}" != "true" ]; then
-            for d in "$CLANG_DIR/bin" "$CLANG_DIR"; do
-              if [ -f "$d/clang-10" ] && [ -x "$d/clang-10" ]; then
-                echo ">> Clang cache HIT at $d"
-                echo "$d" >> $GITHUB_PATH
-                "$d/clang-10" --version
-                exit 0
-              fi
-            done
+          # 缓存命中：wrapper 存在即可直接复用
+          if [ "${CLEAN_BUILD:-false}" != "true" ] && [ -x "$WRAPPER" ]; then
+            echo ">> Clang cache HIT (wrapper at $WRAPPER)"
+            echo "$CLANG_DIR" >> $GITHUB_PATH
+            echo "CLANG_WRAPPER=$WRAPPER" >> $GITHUB_ENV
+            export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+            "$WRAPPER" --version
+            echo ">> Resource dir: $("$WRAPPER" -print-resource-dir)"
+            exit 0
           fi
 
           echo ">> Downloading: ${CLANG_SOURCE}"
@@ -88,40 +87,55 @@ jobs:
           tar -xzf clang.tar.gz -C "$CLANG_DIR" --strip-components=1
           rm -f clang.tar.gz
 
-          # 探测真实的 clang-10 二进制文件（避开 clang/ 目录陷阱）
-          CLANG_BIN_DIR=""
+          # 1) 探测真实的 clang-10 二进制
+          CLANG_BIN=""
           for d in "$CLANG_DIR/bin" "$CLANG_DIR"; do
             [ -d "$d" ] || continue
             if [ -f "$d/clang-10" ] && [ -x "$d/clang-10" ]; then
-              CLANG_BIN_DIR="$d"
+              CLANG_BIN="$d/clang-10"
+              echo ">> Found clang-10: $CLANG_BIN"
+              break
+            fi
+          done
+          [ -n "$CLANG_BIN" ] || { echo "::error::clang-10 not found"; ls -la "$CLANG_DIR"; exit 1; }
+
+          # 2) 探测 resource dir（包含 include/stddef.h 的目录）
+          RESDIR=""
+          for d in "$CLANG_DIR"/lib/clang/*/; do
+            if [ -f "${d}include/stddef.h" ]; then
+              RESDIR="${d%/}"
+              echo ">> Found resource dir: $RESDIR"
               break
             fi
           done
 
-          if [ -z "$CLANG_BIN_DIR" ]; then
-            echo "::error::clang-10 not found in $CLANG_DIR"
+          if [ -z "$RESDIR" ]; then
+            echo "::error::resource dir with include/stddef.h not found"
+            echo ">> Searching all stddef.h:"
+            find "$CLANG_DIR" -name 'stddef.h' 2>/dev/null | head -10
+            echo ">> $CLANG_DIR layout:"
             ls -la "$CLANG_DIR"
-            ls -la "$CLANG_DIR/bin" 2>/dev/null || true
             exit 1
           fi
 
-          echo ">> Clang bin dir: $CLANG_BIN_DIR"
-          echo "$CLANG_BIN_DIR" >> $GITHUB_PATH
+          # 3) 创建 wrapper：显式 -resource-dir
+          cat > "$WRAPPER" <<EOF
+#!/bin/bash
+exec "$CLANG_BIN" -resource-dir="$RESDIR" "\$@"
+EOF
+          chmod +x "$WRAPPER"
 
-          # 验证 clang-10 能正常启动（依赖 libz3.so.4）
+          # 4) 验证
           export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
-          echo ">> clang-10 version:"
-          "$CLANG_BIN_DIR/clang-10" --version
+          echo ">> Wrapper created: $WRAPPER"
+          "$WRAPPER" --version
+          echo ">> Resource dir now: $("$WRAPPER" -print-resource-dir)"
+          [ -f "$RESDIR/include/stddef.h" ] && echo ">> stddef.h OK: $RESDIR/include/stddef.h"
 
-          RESOURCE_DIR="$("$CLANG_BIN_DIR/clang-10" -print-resource-dir)"
-          echo ">> Resource dir: $RESOURCE_DIR"
-
-          if [ ! -f "$RESOURCE_DIR/include/stddef.h" ]; then
-            echo "::error::stddef.h not found in $RESOURCE_DIR/include/"
-            ls -la "$RESOURCE_DIR/include/" 2>/dev/null || true
-            exit 1
-          fi
-          echo ">> stddef.h OK: $RESOURCE_DIR/include/stddef.h"
+          # 5) 暴露到后续步骤
+          echo "$(dirname "$CLANG_BIN")" >> $GITHUB_PATH
+          echo "CLANG_WRAPPER=$WRAPPER" >> $GITHUB_ENV
+          echo "CLANG_RESDIR=$RESDIR" >> $GITHUB_ENV
 
       - name: Clone kernel
         run: |
@@ -162,18 +176,19 @@ jobs:
           EOF
           [ "${ADD_OVERLAYFS_CONFIG:-false}" = "true" ] && echo "CONFIG_OVERLAY_FS=y" >> "$DEFCONFIG"
 
-      # ==================== 编译（CC=clang-10） ====================
+      # ==================== 编译（CC=wrapper） ====================
       - name: Build kernel
         run: |
           set -euo pipefail
           cd "$KERNEL_DIR"
 
-          # 保证 clang-10 运行时能找到 libz3.so.4
           export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
 
+          # 关键：CC 指向 wrapper，自动带 -resource-dir
           MAKE_ARGS=(
             "O=out" "ARCH=${KERNEL_ARCH}"
-            "CC=clang-10"
+            "CC=${CLANG_WRAPPER}"
+            "HOSTCC=${CLANG_WRAPPER}"
             "LD=ld.lld" "AS=llvm-as" "AR=llvm-ar"
             "NM=llvm-nm" "OBJCOPY=llvm-objcopy" "OBJDUMP=llvm-objdump"
             "READELF=llvm-readelf" "STRIP=llvm-strip"
