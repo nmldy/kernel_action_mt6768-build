@@ -53,7 +53,6 @@ jobs:
             zip curl wget unzip xz-utils liblz4-tool lzop device-tree-compiler \
             python3 python-is-python3 git make \
             libz3-4
-          # 验证 libz3.so.4 已就位
           ldconfig -p | grep libz3 || true
           mkdir -p $GITHUB_WORKSPACE/kernel_workspace/clang
 
@@ -87,7 +86,6 @@ jobs:
           tar -xzf clang.tar.gz -C "$CLANG_DIR" --strip-components=1
           rm -f clang.tar.gz
 
-          # 找真正的 clang 二进制（-f 跳过同名目录）
           CLANG_EXEC=""
           for path in \
             "$CLANG_DIR/clang" \
@@ -108,7 +106,6 @@ jobs:
 
           echo ">> Real clang binary: $CLANG_EXEC"
 
-          # wrapper 目录：clang -> 真实二进制
           rm -rf "$WRAPPER" && mkdir -p "$WRAPPER"
           ln -sf "$CLANG_EXEC" "$WRAPPER/clang"
           ln -sf "$CLANG_EXEC" "$WRAPPER/clang++"
@@ -116,7 +113,6 @@ jobs:
           [ -f "$EXEC_DIR/clang-cl" ]  && ln -sf "$EXEC_DIR/clang-cl"  "$WRAPPER/clang-cl"  || true
           [ -f "$EXEC_DIR/clang-cpp" ] && ln -sf "$EXEC_DIR/clang-cpp" "$WRAPPER/clang-cpp" || true
 
-          # 检查 libz3.so.4；缺失则从系统已有 libz3.so 建符号链接兜底
           if ! ldconfig -p | grep -q 'libz3\.so\.4'; then
             echo ">> libz3.so.4 not registered, trying symlink fallback"
             Z3_LIB=$(ldconfig -p | grep -oP '/[^ ]+/libz3\.so$' | head -1 || true)
@@ -131,7 +127,9 @@ jobs:
           echo "$CLANG_DIR" >> $GITHUB_PATH
           echo ">> Wrapper ready: $WRAPPER/clang -> $CLANG_EXEC"
           "$WRAPPER/clang" --version
-          which clang
+          # 只在当前 shell 里显式验证；不依赖 GITHUB_PATH 是否生效
+          export PATH="$WRAPPER:$CLANG_DIR:$PATH"
+          command -v clang || true
 
       - name: Clone kernel
         run: |
