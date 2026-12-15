@@ -43,10 +43,16 @@ jobs:
       - uses: pierotofy/set-swap-space@master
         with: { swap-size-gb: 10 }
 
+      # ==================== 依赖安装（新增 libz3-4） ====================
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi build-essential bc bison flex libssl-dev libbz2-dev zlib1g-dev zip curl wget unzip xz-utils liblz4-tool lzop device-tree-compiler python3 python-is-python3 git make
+          sudo apt-get install -y -qq \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            build-essential bc bison flex libssl-dev libbz2-dev zlib1g-dev \
+            zip curl wget unzip xz-utils liblz4-tool lzop device-tree-compiler \
+            python3 python-is-python3 git make \
+            libz3-4
           mkdir -p $GITHUB_WORKSPACE/kernel_workspace/clang
 
       - name: Cache Clang
@@ -102,12 +108,14 @@ jobs:
           echo ">> Clang bin dir: $CLANG_BIN_DIR"
           echo "$CLANG_BIN_DIR" >> $GITHUB_PATH
 
-          # 验证 clang-10 能正确找到资源目录（stddef.h 在资源目录下）
-          echo ">> Resource dir: $("$CLANG_BIN_DIR/clang-10" -print-resource-dir)"
+          # 验证 clang-10 能正常启动（依赖 libz3.so.4）
+          export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+          echo ">> clang-10 version:"
           "$CLANG_BIN_DIR/clang-10" --version
 
-          # 确认 stddef.h 能被找到
           RESOURCE_DIR="$("$CLANG_BIN_DIR/clang-10" -print-resource-dir)"
+          echo ">> Resource dir: $RESOURCE_DIR"
+
           if [ ! -f "$RESOURCE_DIR/include/stddef.h" ]; then
             echo "::error::stddef.h not found in $RESOURCE_DIR/include/"
             ls -la "$RESOURCE_DIR/include/" 2>/dev/null || true
@@ -154,11 +162,14 @@ jobs:
           EOF
           [ "${ADD_OVERLAYFS_CONFIG:-false}" = "true" ] && echo "CONFIG_OVERLAY_FS=y" >> "$DEFCONFIG"
 
-      # ==================== 编译（关键：CC=clang-10） ====================
+      # ==================== 编译（CC=clang-10） ====================
       - name: Build kernel
         run: |
           set -euo pipefail
           cd "$KERNEL_DIR"
+
+          # 保证 clang-10 运行时能找到 libz3.so.4
+          export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
 
           MAKE_ARGS=(
             "O=out" "ARCH=${KERNEL_ARCH}"
