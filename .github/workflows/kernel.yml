@@ -110,7 +110,6 @@ jobs:
           echo "CLANG_DIR=$CLANG_DIR" >> "$GITHUB_ENV"
           echo "CLANG_BIN=$CLANG_DIR/bin" >> "$GITHUB_ENV"
 
-          # 1) 缓存命中 & 不要求清理 → 直接用
           if [ -x "$CLANG_DIR/bin/clang" ] && [ "${CLEAN_BUILD:-false}" != "true" ]; then
             echo ">> Clang cache HIT at $CLANG_DIR (skip download)"
             echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
@@ -118,7 +117,6 @@ jobs:
             exit 0
           fi
 
-          # 2) 需要下载
           if [ "${CLEAN_BUILD:-false}" = "true" ]; then
             echo ">> CLEAN_BUILD=true → 强制重新下载 Clang"
           else
@@ -162,7 +160,7 @@ jobs:
             echo ">> Failed, next source..."
           done
 
-          [ "$ok" = "true" ] || { echo "::error::All Clang sources failed. 检查 CLANG_BRANCH/CLANG_VERSION 或网络"; exit 1; }
+          [ "$ok" = "true" ] || { echo "::error::All Clang sources failed"; exit 1; }
           [ -x "$CLANG_DIR/bin/clang" ] || { echo "::error::clang missing"; ls -la "$CLANG_DIR"; exit 1; }
 
           echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
@@ -211,11 +209,11 @@ jobs:
           [ -f "$DEFCONFIG" ] || { echo "::error::$DEFCONFIG missing"; exit 1; }
           cp "$DEFCONFIG" "${DEFCONFIG}.orig"
 
-          # 清除冲突项
-          sed -i -E '/^CONFIG_(KSU|KSU_|APATCH)/d'            "$DEFCONFIG"
-          sed -i -E '/^CONFIG_KALLSYMS(=|_)/d'                "$DEFCONFIG"
-          sed -i -E '/^CONFIG_(LTO|LTO_CLANG|THINLTO|CFI)/d'  "$DEFCONFIG"
-          sed -i -E '/^# CONFIG_(LTO|LTO_CLANG|THINLTO|CFI)/d' "$DEFCONFIG"
+          # 清除所有 KALLSYMS / KSU / LTO 相关行（含注释形式）
+          sed -i -E '/^[[:space:]]*CONFIG_(KSU|KSU_|APATCH)/d'            "$DEFCONFIG"
+          sed -i -E '/^[[:space:]]*#?[[:space:]]*CONFIG_KALLSYMS(=|_| )/d' "$DEFCONFIG"
+          sed -i -E '/^[[:space:]]*#?[[:space:]]*CONFIG_KALLSYMS_[A-Z_]+/d' "$DEFCONFIG"
+          sed -i -E '/^[[:space:]]*#?[[:space:]]*CONFIG_(LTO|LTO_CLANG|THINLTO|CFI)/d' "$DEFCONFIG"
 
           # 追加 APatch 必需项
           cat >> "$DEFCONFIG" <<'EOF'
@@ -246,6 +244,8 @@ jobs:
           set -euo pipefail
           cd "$KERNEL_DIR"
 
+          # ⚠️ 关键：4.14 + MTK 内核不要传 LLVM_IAS=1，
+          #    否则 clang 会把 "true" 当成输入文件报错。
           MAKE_ARGS=(
             "O=out"
             "ARCH=${KERNEL_ARCH}"
@@ -262,7 +262,6 @@ jobs:
             "CROSS_COMPILE=${KERNEL_CROSS}"
             "CROSS_COMPILE_ARM32=${KERNEL_CROSS32}"
             "LLVM=1"
-            "LLVM_IAS=1"
             "CONFIG_NO_ERROR_ON_MISMATCH=y"
             "TARGET_BUILD_VARIANT=user"
           )
