@@ -72,7 +72,7 @@ jobs:
             build-essential bc bison flex libssl-dev libncurses-dev \
             libelf-dev xz-utils zip curl wget git cpio file \
             binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
-            p7zip-full
+            libz3-4 p7zip-full
 
       # -----------------------------------------------------------------------
       - name: 4. 下载并部署 Clang 10 工具链
@@ -82,15 +82,24 @@ jobs:
             -o "$GITHUB_WORKSPACE/clang.tar.gz" "$CLANG_SOURCE"
           tar -xzf "$GITHUB_WORKSPACE/clang.tar.gz" -C "$GITHUB_WORKSPACE/clang"
 
-          # 自动定位 clang 二进制所在目录，兼容不同的压缩包层级
-          CLANG_BIN="$(find "$GITHUB_WORKSPACE/clang" -type f -path '*/bin/clang' | head -n1)"
+          # 定位 clang 二进制目录。
+          # 注意：该工具链里 bin/clang 是指向 clang-10 的符号链接，
+          # 不能用 -type f（会漏掉符号链接）；用 -name clang 同时兼容普通文件/链接，
+          # 并用 -print -quit 只取第一个结果。
+          CLANG_BIN="$(find "$GITHUB_WORKSPACE/clang" -name clang -path '*/bin/clang' -print -quit)"
           if [ -z "$CLANG_BIN" ]; then
             echo "::error::在 Clang 压缩包中找不到 bin/clang，请检查 CLANG_SOURCE"
             exit 1
           fi
           CLANG_DIR="$(dirname "$CLANG_BIN")"
           echo "$CLANG_DIR" >> "$GITHUB_PATH"
+          echo "CLANG_DIR=$CLANG_DIR" >> "$GITHUB_ENV"
           export PATH="$CLANG_DIR:$PATH"
+          # 运行自检：该 Clang 依赖系统 libz3.so.4（已在依赖步骤安装 libz3-4）
+          if ! "$CLANG_BIN" --version >/dev/null 2>&1; then
+            echo "::error::clang 无法运行，多半是缺少 libz3.so.4，请确认 libz3-4 已安装"
+            exit 1
+          fi
           "$CLANG_BIN" --version | head -n 2
 
       # -----------------------------------------------------------------------
@@ -158,7 +167,7 @@ jobs:
       - name: 8. 编译内核
         working-directory: kernel
         run: |
-          CLANG_DIR="$(dirname "$(find "$GITHUB_WORKSPACE/clang" -type f -path '*/bin/clang' | head -n1)")"
+          # 直接使用第 4 步写入 GITHUB_ENV 的 CLANG_DIR，不再重复 find
           export PATH="$CLANG_DIR:$PATH"
           export ARCH="$KERNEL_ARCH"
           export SUBARCH="arm64"
