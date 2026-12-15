@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       CLEAN_BUILD:
-        description: "不使用缓存（clang / 源码）强制全新构建"
+        description: "忽略 Clang 缓存，强制重新下载（默认 false 走缓存）"
         required: false
         default: "false"
         type: boolean
@@ -34,7 +34,6 @@ jobs:
           source config.env
           set +a
 
-          # 只导出真正需要的变量（白名单）
           vars=(
             KERNEL_SOURCE KERNEL_SOURCE_BRANCH KERNEL_CONFIG
             KERNEL_IMAGE_NAME KERNEL_ARCH KERNEL_CROSS KERNEL_CROSS32
@@ -52,7 +51,7 @@ jobs:
           done
 
           echo "─── Effective config ───"
-          cat "$GITHUB_ENV" | tail -n 40
+          tail -n 40 "$GITHUB_ENV"
 
       - name: Free Disk Space
         uses: jlumbroso/free-disk-space@main
@@ -85,7 +84,18 @@ jobs:
             python3 python-is-python3 git make
           mkdir -p "$GITHUB_WORKSPACE/kernel_workspace/clang"
 
-      # ---------------- Clang 下载（多源 + 校验 + 兼容布局） ----------------
+      # ---------------- Clang 缓存（关键：让 CLEAN_BUILD 有意义） ----------------
+      - name: Cache Clang toolchain
+        id: cache-clang
+        if: ${{ inputs.CLEAN_BUILD != true }}
+        uses: actions/cache@v4
+        with:
+          path: kernel_workspace/clang/clang-${{ env.CLANG_VERSION }}
+          key: clang-${{ env.CLANG_VERSION }}-${{ env.CLANG_BRANCH }}-v1
+          restore-keys: |
+            clang-${{ env.CLANG_VERSION }}-${{ env.CLANG_BRANCH }}-
+
+      # ---------------- Clang 下载 ----------------
       - name: Fetch AOSP Clang
         id: clang
         shell: bash
@@ -99,18 +109,25 @@ jobs:
           echo "CLANG_DIR=$CLANG_DIR" >> "$GITHUB_ENV"
           echo "CLANG_BIN=$CLANG_DIR/bin" >> "$GITHUB_ENV"
 
-          # 命中缓存则跳过
-          if [ -x "$CLANG_DIR/bin/clang" ] && [ "${CLEAN_BUILD:-false}" != "true" ]; then
-            echo ">> Clang cache hit at $CLANG_DIR"
+          # 1) 缓存命中 & 不要求清理 → 直接用
+          if [ -x "$CLANG_DIR/bin/clang" ] && [ "${CLEAN_BUILD}" != "true" ]; then
+            echo ">> Clang cache HIT at $CLANG_DIR (skip download)"
+            echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
             "$CLANG_DIR/bin/clang" --version
             exit 0
+          fi
+
+          # 2) 需要下载
+          if [ "${CLEAN_BUILD}" = "true" ]; then
+            echo ">> CLEAN_BUILD=true → 强制重新下载 Clang"
+          else
+            echo ">> Cache MISS → 下载 Clang ${CLANG_VERSION}"
           fi
 
           rm -rf "$CLANG_DIR"
           mkdir -p "$CLANG_DIR"
           cd "$CLANG_ROOT"
 
-          # 三路源：AOSP 官方 → AOSPA → LineageOS
           URLS=(
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${CLANG_BRANCH}/${CLANG_VERSION}.tar.gz"
             "https://github.com/AOSPA/android_prebuilts_clang_kernel_linux-x86_clang-${CLANG_VERSION}/archive/refs/heads/master.tar.gz"
@@ -128,7 +145,6 @@ jobs:
                 rm -rf _extract && mkdir _extract
                 tar -xzf clang.tar.gz -C _extract
 
-                # 兼容两种目录布局
                 shopt -s dotglob nullglob
                 entries=(_extract/*)
                 if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then
@@ -145,12 +161,9 @@ jobs:
             echo ">> Failed, next source..."
           done
 
-          if [ "$ok" != "true" ]; then
-            echo "::error::All Clang download sources failed. Update CLANG_BRANCH/CLANG_VERSION in config.env"
-            exit 1
-          fi
+          [ "$ok" = "true" ] || { echo "::error::All Clang sources failed. 检查 CLANG_BRANCH/CLANG_VERSION 或网络"; exit 1; }
+          [ -x "$CLANG_DIR/bin/clang" ] || { echo "::error::clang missing"; ls -la "$CLANG_DIR"; exit 1; }
 
-          [ -x "$CLANG_DIR/bin/clang" ] || { echo "::error::clang not executable"; ls -la "$CLANG_DIR"; exit 1; }
           echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
           "$CLANG_DIR/bin/clang" --version
 
@@ -169,7 +182,6 @@ jobs:
             "$KERNEL_SOURCE" \
             android-kernel
           cd android-kernel
-          # 子模块首次 clone 可能未展开（深度裁剪），补一次
           git submodule update --init --recursive --depth=1 || true
           echo "KERNEL_DIR=$(pwd)" >> "$GITHUB_ENV"
           git log -1 --pretty='>>> HEAD: %h %s (%an, %ad)' --date=iso
@@ -198,13 +210,13 @@ jobs:
           [ -f "$DEFCONFIG" ] || { echo "::error::$DEFCONFIG missing"; exit 1; }
           cp "$DEFCONFIG" "${DEFCONFIG}.orig"
 
-          # 1) 清除冲突项（KSU / 已有 KALLSYMS / LTO）
-          sed -i -E '/^CONFIG_(KSU|KSU_|APATCH)/d'      "$DEFCONFIG"
-          sed -i -E '/^CONFIG_KALLSYMS(=|_)/d'          "$DEFCONFIG"
+          # 清除冲突项
+          sed -i -E '/^CONFIG_(KSU|KSU_|APATCH)/d'       "$DEFCONFIG"
+          sed -i -E '/^CONFIG_KALLSYMS(=|_)/d'           "$DEFCONFIG"
           sed -i -E '/^CONFIG_(LTO|LTO_CLANG|THINLTO|CFI)/d' "$DEFCONFIG"
           sed -i -E '/^# CONFIG_(LTO|LTO_CLANG|THINLTO|CFI)/d' "$DEFCONFIG"
 
-          # 2) 追加 APatch 必需项
+          # 追加 APatch 必需项
           cat >> "$DEFCONFIG" <<'EOF'
 
           # --- APatch support (auto-injected) ---
@@ -261,7 +273,7 @@ jobs:
           echo "─── out/.config APatch 关键项 ───"
           grep -E '^CONFIG_(KALLSYMS|KALLSYMS_ALL|KSU|LTO|OVERLAY_FS)' out/.config || true
 
-          # 强校验 APatch 必需项
+          # 硬校验 APatch 必需项
           for sym in KALLSYMS KALLSYMS_ALL; do
             if ! grep -q "^CONFIG_${sym}=y" out/.config; then
               echo "::error::CONFIG_${sym} missing after olddefconfig"
@@ -317,7 +329,6 @@ jobs:
           rm -rf AnyKernel3/.git
           rm -f  AnyKernel3/README.md
 
-          # 打包内核镜像（按优先级）
           BOOT_DIR="android-kernel/out/arch/${KERNEL_ARCH}/boot"
           packed=""
           for n in "${KERNEL_IMAGE_NAME}" Image.gz-dtb Image.gz Image; do
@@ -330,7 +341,6 @@ jobs:
           done
           [ -n "$packed" ] || { echo "::error::No image to pack"; exit 1; }
 
-          # 生成版本文件方便辨识
           {
             echo "Kernel: MT6768 / merlin"
             echo "Config: ${KERNEL_CONFIG}"
