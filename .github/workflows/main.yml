@@ -1,7 +1,7 @@
 name: Compress to 7z
 
 on:
-  workflow_dispatch:  # 手动触发，也可按需改为 push 等
+  workflow_dispatch:
 
 jobs:
   compress:
@@ -17,8 +17,7 @@ jobs:
 
       - name: Create 7z archive
         run: |
-          # 将下面的 ./path/to/compress/* 替换为你要压缩的实际路径
-          7z a -t7z release.7z ./path/to/compress/*
+          7z a -t7z release.7z ./ -xr!'.git' -xr!'.github' -xr!'release.7z'
 
       - name: Upload 7z artifact
         uses: actions/upload-artifact@v4
